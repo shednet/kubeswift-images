@@ -25,7 +25,6 @@ validate_manifest() {
         (.version | type == "string" and test("^[a-z0-9][a-z0-9._-]{0,127}$"))
         and (.asset_url | https)
         and (.asset_sha256 | hex)
-        and (.virtual_size | type == "number" and . > 0 and . <= 9007199254740991 and . == floor)
         and (.repository | type == "string" and test("^ghcr\\.io/[a-z0-9]+([._-]+[a-z0-9]+)*(/[a-z0-9]+([._-]+[a-z0-9]+)*)+$"))
         and (.format == "raw" or .format == "qcow2")
         and (.compression == "none" or .compression == "xz" or .compression == "gzip")
@@ -143,21 +142,24 @@ write_sparse() {
 
 convert_qcow2() {
     local qcow2=$1
-    qemu-img info -f qcow2 --output=json "$qcow2" | jq -e --argjson size "$virtual_size" '
-        .format == "qcow2"
-        and .["virtual-size"] == $size
-        and .["backing-filename"] == null
-        and .["format-specific"].data["data-file"] == null
-    ' >/dev/null || die 'Expected a standalone QCOW2 disk of the declared virtual size'
+    local qcow2_size
+    qcow2_size=$(qemu-img info -f qcow2 --output=json "$qcow2" | jq -er '
+        select(.format == "qcow2"
+            and .["backing-filename"] == null
+            and .["format-specific"].data["data-file"] == null)
+        | .["virtual-size"] | numbers | select(. > 0)
+    ') || die 'Expected a standalone QCOW2 disk with a positive virtual size'
 
     qemu-img convert -f qcow2 -O raw -S 4096 "$qcow2" "$raw_disk"
     sample_disk converted
+    [[ $(stat --format=%s -- "$raw_disk") == "$qcow2_size" ]] ||
+        die 'Converted raw disk size differs from the QCOW2 virtual size'
     qemu-img compare -f qcow2 -F raw "$qcow2" "$raw_disk"
 }
 
 prepare() {
     local asset="$workdir/source.asset"
-    local qcow2
+    local qcow2 raw_size
 
     [[ -z $(find "$workdir" -mindepth 1 -maxdepth 1 -print -quit) ]] ||
         die 'Prepare requires an empty work directory'
@@ -186,15 +188,15 @@ prepare() {
         sample_disk decompressed
     fi
 
-    [[ $(stat --format=%s -- "$raw_disk") == "$virtual_size" ]] ||
-        die 'Raw disk size differs from the declared virtual size'
+    [[ -s $raw_disk ]] || die 'Raw disk is empty'
+    raw_size=$(stat --format=%s -- "$raw_disk")
     if cmp -s -n 4 -- "$raw_disk" <(printf 'QFI\373'); then
         die 'Expected a raw disk, but its header would be treated as QCOW2 by swiftctl'
     fi
     file_sha256 "$raw_disk" > "$workdir/raw.sha256"
     printf '%s\n' "$manifest_sha256" > "$workdir/prepared-manifest.sha256"
     printf 'Source asset SHA-256: %s\nRaw SHA-256: %s\nRaw logical size: %s bytes\n' \
-        "$asset_sha256" "$(< "$workdir/raw.sha256")" "$virtual_size"
+        "$asset_sha256" "$(< "$workdir/raw.sha256")" "$raw_size"
 }
 
 registry_manifest_status() {
@@ -231,7 +233,7 @@ push() {
     declared_raw_sha256=$(< "$workdir/raw.sha256")
     [[ $declared_raw_sha256 =~ ^[a-f0-9]{64}$ ]] || die 'Invalid prepared raw checksum'
     start_disk_monitor
-    [[ $(stat --format=%s -- "$raw_disk") == "$virtual_size" &&
+    [[ -s $raw_disk &&
        $(file_sha256 "$raw_disk") == "$declared_raw_sha256" ]] ||
         die 'Prepared raw disk differs from the verified disk'
 
@@ -277,7 +279,6 @@ validate_manifest
 version=$(jq -r '.version' <<< "$manifest")
 asset_url=$(jq -r '.asset_url' <<< "$manifest")
 asset_sha256=$(jq -r '.asset_sha256' <<< "$manifest")
-virtual_size=$(jq -r '.virtual_size' <<< "$manifest")
 repository=$(jq -r '.repository' <<< "$manifest")
 format=$(jq -r '.format' <<< "$manifest")
 compression=$(jq -r '.compression' <<< "$manifest")

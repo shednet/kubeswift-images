@@ -13,7 +13,6 @@ expected_raw=$4
 repository=$(jq -er '.repository | strings' "$manifest")
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 reader=$(jq -er '.reader_image | strings' "$script_dir/../tools.json")
-virtual_size=$(jq -er '.virtual_size | numbers | select(. > 0 and floor == .)' "$manifest")
 
 if [[ ! $repository =~ ^ghcr\.io/[a-z0-9._/-]+$ ||
     ! $digest =~ ^sha256:[0-9a-f]{64}$ ||
@@ -43,12 +42,11 @@ esac
     --mount "type=bind,source=$workdir,target=/out" "$reader" \
     --mode=download-image --file=/out/disk.raw --repository="$repository" --digest="$digest"
 
-actual_size=$(stat -c '%s' -- "$raw")
-if [[ $actual_size != "$virtual_size" ]]; then
-    printf 'Raw size mismatch. Expected %s bytes, got %s.\n' "$virtual_size" "$actual_size" >&2
+if [[ ! -s $raw ]]; then
+    echo "Reconstructed raw disk is missing or empty." >&2
     exit 1
 fi
-
+actual_size=$(stat -c '%s' -- "$raw")
 actual_raw=$(sha256sum -- "$raw")
 actual_raw=${actual_raw%% *}
 if [[ $actual_raw != "$expected_raw" ]]; then
