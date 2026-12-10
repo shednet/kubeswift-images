@@ -7,10 +7,11 @@ die() {
     exit 1
 }
 
-[[ $# == 3 && ( $1 == prepare || $1 == push ) ]] ||
-    die 'Usage: publish.sh {prepare|push} MANIFEST WORKDIR'
+[[ $# == 3 && ( $1 == prepare || $1 == push || $1 == sign ) ]] ||
+    die 'Usage: publish.sh {prepare|push} MANIFEST WORKDIR or publish.sh sign MANIFEST OCI_DIGEST'
 operation=$1
-tools_file="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)/tools.json"
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+tools_file="$script_dir/../tools.json"
 manifest=$(jq -cesS '
     if length == 1 and (.[0] | type) == "object" then .[0]
     else error("Expected one JSON image manifest") end
@@ -200,6 +201,7 @@ prepare() {
 }
 
 registry_manifest_status() {
+    local reference=$1
     local token
     local media_types='application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.artifact.manifest.v1+json'
     token=$(
@@ -213,7 +215,26 @@ registry_manifest_status() {
     printf 'Authorization: Bearer %s\n' "$token" > "$auth_dir/header"
     curl --disable --silent --show-error --header "@$auth_dir/header" \
         --header "Accept: $media_types" --output "$auth_dir/manifest.json" \
-        --write-out '%{http_code}' "https://ghcr.io/v2/${repository#ghcr.io/}/manifests/$version"
+        --write-out '%{http_code}' "https://ghcr.io/v2/${repository#ghcr.io/}/manifests/$reference"
+}
+
+registry_manifest_missing() {
+    jq -e '
+        .errors | type == "array" and length > 0
+            and all(.[]; .code == "MANIFEST_UNKNOWN" or .code == "NAME_UNKNOWN")
+    ' "$auth_dir/manifest.json" >/dev/null
+}
+
+read_registry_credentials() {
+    ghcr_secret=${GHCR_TOKEN:-}
+    unset GHCR_TOKEN
+    [[ ${GHCR_USER:-} =~ ^[A-Za-z0-9-]+$ && $ghcr_secret =~ ^[A-Za-z0-9_.-]+$ ]] ||
+        die 'Set GHCR_USER and GHCR_TOKEN to the workflow credentials'
+}
+
+write_registry_config() {
+    printf '%s:%s' "$GHCR_USER" "$ghcr_secret" | base64 -w0 |
+        jq -Rc '{auths: {"ghcr.io": {auth: .}}}' > "$auth_dir/config.json"
 }
 
 push() {
@@ -221,10 +242,7 @@ push() {
     local swiftctl="$workdir/swiftctl"
     local declared_raw_sha256 reported_digest registry_digest
 
-    ghcr_secret=${GHCR_TOKEN:-}
-    unset GHCR_TOKEN
-    [[ ${GHCR_USER:-} =~ ^[A-Za-z0-9-]+$ && $ghcr_secret =~ ^[A-Za-z0-9_.-]+$ ]] ||
-        die 'Set GHCR_USER and GHCR_TOKEN to the workflow credentials'
+    read_registry_credentials
     [[ ! -e $workdir/manifest.digest ]] || die 'Work directory already contains a published manifest digest'
     [[ -f $workdir/prepared-manifest.sha256 &&
        $(< "$workdir/prepared-manifest.sha256") == "$manifest_sha256" ]] ||
@@ -246,20 +264,15 @@ push() {
     chmod u+x -- "$swiftctl"
 
     auth_dir=$(mktemp -d "$workdir/ghcr.XXXXXX")
-    status=$(registry_manifest_status) || die 'Could not determine whether the version tag exists'
+    status=$(registry_manifest_status "$version") || die 'Could not determine whether the version tag exists'
     case $status in
         200) die "Version tag already exists: $repository:$version" ;;
-        404) jq -e '
-            .errors | type == "array" and length > 0
-                and all(.[]; .code == "MANIFEST_UNKNOWN" or .code == "NAME_UNKNOWN")
-        ' "$auth_dir/manifest.json" >/dev/null ||
+        404) registry_manifest_missing ||
             die 'GHCR returned an ambiguous 404 when checking the version tag' ;;
         *) die "GHCR returned HTTP $status when checking the version tag" ;;
     esac
 
-    # Give swiftctl only the release credentials via its ORAS Docker config.
-    printf '%s:%s' "$GHCR_USER" "$ghcr_secret" | base64 -w0 |
-        jq -Rc '{auths: {"ghcr.io": {auth: .}}}' > "$auth_dir/config.json"
+    write_registry_config
     sample_disk before-push
     DOCKER_CONFIG="$auth_dir" "$swiftctl" image publish "$raw_disk" \
         --to "$repository" --tag "$version" --os-type "$os_type" | tee "$workdir/swiftctl.log"
@@ -267,7 +280,7 @@ push() {
 
     reported_digest=$(awk '$1 == "digest:" { print $2 }' "$workdir/swiftctl.log")
     [[ $reported_digest =~ ^sha256:[a-f0-9]{64}$ ]] || die 'Could not read the OCI digest from swiftctl output'
-    status=$(registry_manifest_status) || die 'Could not resolve the published version tag'
+    status=$(registry_manifest_status "$version") || die 'Could not resolve the published version tag'
     [[ $status == 200 ]] || die "Published version tag returned HTTP $status"
     registry_digest="sha256:$(file_sha256 "$auth_dir/manifest.json")"
     [[ $registry_digest == "$reported_digest" ]] || die 'GHCR manifest differs from the digest reported by swiftctl'
@@ -275,14 +288,54 @@ push() {
     printf 'Published %s@%s\n' "$repository" "$registry_digest"
 }
 
+sign() {
+    local expected_digest=$1
+    local status registry_digest signature_tag
+
+    [[ $expected_digest =~ ^sha256:[a-f0-9]{64}$ ]] ||
+        die 'Provide the exact sha256 OCI digest from the publish run'
+    read_registry_credentials
+    trap finish EXIT
+    auth_dir=$(mktemp -d)
+    status=$(registry_manifest_status "$version") || die 'Could not resolve the version tag'
+    [[ $status == 200 ]] || die "Version tag returned HTTP $status: $repository:$version"
+    registry_digest="sha256:$(file_sha256 "$auth_dir/manifest.json")"
+    [[ $registry_digest == "$expected_digest" ]] ||
+        die "Version tag $repository:$version resolves to $registry_digest, expected $expected_digest"
+
+    # GHCR can store OCI referrers in an index under this digest-derived tag.
+    # Check with all manifest media types so an older disk tag cannot look absent.
+    signature_tag=${expected_digest/:/-}
+    status=$(registry_manifest_status "$signature_tag") || die 'Could not check the signature index tag'
+    case $status in
+        200) jq -e '
+            .mediaType == "application/vnd.oci.image.index.v1+json"
+            and (.manifests | type == "array" and all(.[];
+                .platform == null and (.artifactType | type == "string")))
+        ' "$auth_dir/manifest.json" >/dev/null ||
+            die "Signature index tag $signature_tag is already used by another artifact" ;;
+        404) registry_manifest_missing || die 'GHCR returned an ambiguous 404 for the signature index tag' ;;
+        *) die "Signature index tag returned HTTP $status: $repository:$signature_tag" ;;
+    esac
+
+    write_registry_config
+    DOCKER_CONFIG="$auth_dir" "$script_dir/image-signature.sh" sign "$repository@$expected_digest"
+}
+
 validate_manifest
 version=$(jq -r '.version' <<< "$manifest")
+[[ ! $version =~ ^sha256-[a-f0-9]{64}$ ]] ||
+    die 'Version tags in the form sha256-<64 hex digits> are reserved for signature indexes'
 asset_url=$(jq -r '.asset_url' <<< "$manifest")
 asset_sha256=$(jq -r '.asset_sha256' <<< "$manifest")
 repository=$(jq -r '.repository' <<< "$manifest")
 format=$(jq -r '.format' <<< "$manifest")
 compression=$(jq -r '.compression' <<< "$manifest")
 os_type=$(jq -r '.os_type' <<< "$manifest")
+if [[ $operation == sign ]]; then
+    sign "$3"
+    exit
+fi
 mkdir -p -- "$3"
 workdir=$(cd -- "$3" && pwd -P)
 raw_disk="$workdir/disk.raw"

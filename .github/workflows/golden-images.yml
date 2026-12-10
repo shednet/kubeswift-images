@@ -14,10 +14,10 @@ on:
       mode:
         description: Operation
         type: choice
-        options: [prepare, publish, verify]
+        options: [prepare, publish, retry-signing, verify]
         default: prepare
       oci_digest:
-        description: OCI manifest digest for verify mode
+        description: OCI manifest digest for verify or retry-signing mode
         type: string
       raw_sha256:
         description: Raw disk SHA-256 for verify mode
@@ -63,7 +63,11 @@ jobs:
         run: scripts/publish.sh prepare "$MANIFEST" "$RUNNER_TEMP/golden-image" | tee -a "$GITHUB_STEP_SUMMARY"
 
   publish:
-    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && inputs.mode == 'publish'
+    if: >-
+      github.repository == 'shednet/kubeswift-images' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_name == github.event.repository.default_branch &&
+      (inputs.mode == 'publish' || inputs.mode == 'retry-signing')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     concurrency:
@@ -71,6 +75,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      id-token: write
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -81,20 +86,22 @@ jobs:
         run: |
           manifest=$(scripts/select-image.sh "$IMAGE_NAME" "$IMAGE_VERSION")
           printf 'manifest=%s\n' "$manifest" >> "$GITHUB_OUTPUT"
-          printf 'signed=%s\n' "$(jq -r '.signature != null' "$manifest")" >> "$GITHUB_OUTPUT"
       - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
-        if: steps.image.outputs.signed == 'true'
         with:
           cosign-release: v3.1.3
       - name: Install disk tools
+        if: inputs.mode == 'publish'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-utils xz-utils
       - name: Verify source and prepare raw disk
+        if: inputs.mode == 'publish'
         env:
           MANIFEST: ${{ steps.image.outputs.manifest }}
         run: scripts/publish.sh prepare "$MANIFEST" "$RUNNER_TEMP/golden-image" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Publish to GHCR
+        id: upload
+        if: inputs.mode == 'publish'
         env:
           MANIFEST: ${{ steps.image.outputs.manifest }}
           GHCR_USER: ${{ github.actor }}
@@ -106,16 +113,25 @@ jobs:
           asset_sha256=$(jq -er .asset_sha256 "$MANIFEST")
           oci_digest=$(< "$work/manifest.digest")
           raw_sha256=$(< "$work/raw.sha256")
+          printf 'oci_digest=%s\n' "$oci_digest" >> "$GITHUB_OUTPUT"
           {
-            printf '\n## Published golden image\n\n'
+            printf '\n## Uploaded golden image\n\n'
             printf -- "- Pull reference \`%s@%s\`\n" "$repository" "$oci_digest"
             printf -- "- Source asset SHA-256 \`%s\`\n" "$asset_sha256"
             printf -- "- OCI manifest digest \`%s\`\n" "$oci_digest"
             printf -- "- Raw disk SHA-256 \`%s\`\n" "$raw_sha256"
             awk '/^Disk usage peak:/ { print "\n" $0 }' "$work/push.log"
-            printf '\nWhen the package is public, verify it in a fresh job using the verify mode or run the same check locally.\n\n'
+            printf '\nIf signing fails, dispatch retry-signing with this image, version, and OCI manifest digest.\n'
+            printf '\nAfter signing succeeds and the package is public, dispatch verify or run the same check locally.\n\n'
             printf "\`\`\`bash\nscripts/verify.sh %s \"\$(mktemp -d)\" %s %s\n\`\`\`\n" "$MANIFEST" "$oci_digest" "$raw_sha256"
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Sign and verify the OCI digest
+        env:
+          MANIFEST: ${{ steps.image.outputs.manifest }}
+          OCI_DIGEST: ${{ steps.upload.outputs.oci_digest || inputs.oci_digest }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: scripts/publish.sh sign "$MANIFEST" "$OCI_DIGEST" | tee -a "$GITHUB_STEP_SUMMARY"
 
   verify:
     if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && inputs.mode == 'verify'
@@ -125,6 +141,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
+        with:
+          cosign-release: v3.1.3
       - name: Pull anonymously and verify raw disk
         env:
           OCI_DIGEST: ${{ inputs.oci_digest }}

@@ -38,6 +38,7 @@ case ${CONTAINER_ENGINE:-docker} in
     podman) runtime=(podman run --authfile "$config_dir/config.json" --userns=keep-id) ;;
     *) echo "CONTAINER_ENGINE must be docker or podman." >&2; exit 2 ;;
 esac
+DOCKER_CONFIG="$config_dir" "$script_dir/image-signature.sh" verify "$repository@$digest"
 "${runtime[@]}" --rm --platform linux/amd64 --user "$(id -u):$(id -g)" \
     --mount "type=bind,source=$workdir,target=/out" "$reader" \
     --mode=download-image --file=/out/disk.raw --repository="$repository" --digest="$digest"
