@@ -1,0 +1,9 @@
+{
+  "version": "3.25.0",
+  "repository": "ghcr.io/shednet/kubeswift-images/alpine-tiny",
+  "asset_url": "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/cloud/alpine-3.25.0-x86_64-tiny-r0.qcow2",
+  "asset_sha256": "eff54d1c18f2001bdb52646e2a66dac27a98f3894fff22919161ec2601f9eb94",
+  "format": "qcow2",
+  "compression": "none",
+  "os_type": "linux"
+}
