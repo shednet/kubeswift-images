@@ -27,9 +27,13 @@ For upstreams that sign checksum lists with Sigstore, add an optional `signature
 
 ## Run the workflow
 
+Pushing a new or changed manifest under `images/IMAGE/VERSION.json` to `main` publishes that image version automatically. The job prepares the disk, pushes it to GHCR, signs and verifies the OCI digest, then pulls by digest and checks the reconstructed disk’s SHA-256. It uses the workflow token for the pull, so this check also works for private packages. An existing version tag causes the publish to fail. Use a new version for a different disk.
+
+The workflow also supports manual runs.
+
 1. Open **Publish golden images** in Actions. Enter the image and version, and choose **prepare** to check the source and build a sparse raw disk. The workflow infers the disk size and reports it alongside the raw SHA-256 and sampled disk usage.
-2. Choose **publish** with the same image and version to push to GHCR. The job signs the OCI digest with GitHub Actions OIDC and immediately verifies that signature. The summary gives the immutable pull reference and both checksums. The workflow serializes publishes for each image and refuses existing version tags.
-3. For public access, set the package visibility to **Public** in GitHub. Then choose **verify** with the image, version, OCI digest, and raw SHA-256 from the publish summary. The job checks the signature anonymously before pulling and hashing the reconstructed disk.
+2. Choose **publish** with the same image and version to run the same publish pipeline on demand. The workflow serializes runs for each image version and gives the immutable pull reference and checksums in the summary.
+3. To repeat the disk check after a publish, choose **verify** with the image, version, OCI digest, and raw SHA-256 from the publish summary. Verification is anonymous for public packages. For a private package, enable **Use the workflow token when verifying a private package**.
 
 Repeat the workflow for each image or version. Keep disk files out of Git. The workflow retains only logs and summaries.
 
