@@ -1,0 +1,13 @@
+*.xz
+*.qcow2
+*.raw
+*.img
+*.iso
+*.ova
+*.vdi
+*.vhdx
+*.vmdk
+/work/
+*.img.gz
+*.qcow2.gz
+*.raw.gz

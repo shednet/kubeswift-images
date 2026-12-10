@@ -1,0 +1,7 @@
+{
+  "swiftctl": {
+    "version": "0.30.1",
+    "sha256": "796e2c8412034f793c35d195b51f430113a3f689dffddd8b9ba6d26847ef30c2"
+  },
+  "reader_image": "ghcr.io/kubeswift-io/kubeswift/snapshot-oras@sha256:39549e3097d333d73b11053487ebe1eaa3a019435dcfcd52d4f15d62b5ba09bc"
+}
